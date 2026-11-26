@@ -6361,6 +6361,42 @@ impl<'a> Lower<'a> {
     // level 0, so sizes the code shifts by it come out right) and the other
     // dwords (addresses, formats, tiling) have no host value: reading them
     // stops the program.
+    /// The record count (GFX10 V# dword 2) of the buffer view a table load at `site`
+    /// reads, from the host view's size: in bytes for a raw view, in elements of the
+    /// range's stride for a structured one, as [`Self::descriptor_data`] counts them.
+    /// None where the table range is not a buffer view. Port of Corgansm/victory-corgi 53e7682.
+    fn records_of(&mut self, site: Site) -> Result<Option<V>, Why> {
+        let src = Source::Loaded { load: site, first: 0 };
+        let Some(used) = self.used_kind(&src) else {
+            return Ok(None);
+        };
+        let (dwords, kind, stride) = (used.dwords, used.kind, used.stride);
+        if dwords != 4 || !matches!(kind, ResourceType::Srv | ResourceType::Uav) {
+            return Ok(None);
+        }
+        // A stride of 4 or less may be a typed view's component count: not a structured buffer.
+        if stride <= 4 {
+            return Err("a record count of a view whose stride is 4 or less");
+        }
+        let u = if kind == ResourceType::Uav { 0x1000 } else { 0 };
+        let h = self.handle(site, &src, false, (11 | u, 0))?;
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+        let mip = self.s.m.undef(i32t);
+        let d = self
+            .s
+            .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
+        let n = self.s.m.extract(c, d, 0);
+        let n = if stride > 1 {
+            let k = self.s.m.i32(stride);
+            self.s.m.bin(c, Bin::UDiv, n, k)
+        } else {
+            n
+        };
+        Ok(Some(n))
+    }
+
     fn descriptor_data(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
         const OTHER: Why = "a descriptor's address or format read as data";
         let Fields::Smem {
@@ -6468,11 +6504,23 @@ impl<'a> Lower<'a> {
             if count <= 4
                 && let Some((lo, hi)) = self.view_address(site)
             {
+                // Its record count too, where the code reads it (an empty
+                // buffer skips the work: `s_cmp_eq_u32 s2, 0`). Port of Corgansm/victory-corgi 53e7682.
+                let records = if count >= 3
+                    && inst.write(Reg::S(code + 2)).is_some_and(|v| {
+                        self.x.p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.reads.iter().any(|r| r.1 == v))
+                    })
+                {
+                    self.records_of(site)?
+                } else {
+                    None
+                };
                 for k in 0..count {
                     let reg = Reg::S(code + k as u8);
-                    match k {
-                        0 => self.write(inst, reg, lo, None),
-                        1 => self.write(inst, reg, hi, None),
+                    match (k, records) {
+                        (0, _) => self.write(inst, reg, lo, None),
+                        (1, _) => self.write(inst, reg, hi, None),
+                        (2, Some(n)) => self.write(inst, reg, n, None),
                         _ => {
                             if let Some(v) = inst.write(reg) {
                                 self.vals.insert(v, Val::Missing(OTHER));
