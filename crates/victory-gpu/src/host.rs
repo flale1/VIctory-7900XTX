@@ -8967,6 +8967,7 @@ impl Meter {
                     }
                 }
             }
+            tracing::info!("textures shown, since the start (crate::texlate): {}", crate::texlate::line());
             tracing::info!(
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
