@@ -608,6 +608,25 @@ pub fn emit(
                 }
             }
         }
+        // Last resort, since the host refuses `WaveSize(64)`: LDS read and written inside one
+        // lane-branch region without a barrier there ([`lower::with_loose_lds`]). Approximate, so
+        // off unless `VICTORY_WAVE_LOOSE_LDS=1` (port of Corgansm/victory-corgi 53e7682).
+        if !strict && std::env::var_os("VICTORY_WAVE_LOOSE_LDS").is_some_and(|v| v == "1") {
+            let again = lower::with_loose_lds(|| emit_program(c, native, p, st, io, res));
+            report("LDS without barriers in lane branches (APPROXIMATE)", &again);
+            if done(&again) {
+                return again.map(|(shader, _)| shader);
+            }
+            for (name, f) in &forms {
+                if let Some((p, st, io, res)) = f {
+                    let again = lower::with_loose_lds(|| emit_program(c, native, p, st, io, res));
+                    report(&format!("LDS without barriers in lane branches (APPROXIMATE), {name}"), &again);
+                    if done(&again) {
+                        return again.map(|(shader, _)| shader);
+                    }
+                }
+            }
+        }
     }
     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
     // trace programs): right once the wave takes that skip together ([`widen`]; the
