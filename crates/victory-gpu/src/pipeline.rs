@@ -472,11 +472,25 @@ pub(crate) fn making() -> u64 {
 #[cfg(all(windows, feature = "diagnostics"))]
 static DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 
+/// `VICTORY_SKIP_PIPELINES` as its text: the value itself, or with `@path` the
+/// text of that file (one hash per line, or separated by commas). A file that
+/// cannot be read is named in the log and counts as empty.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn skip_source(value: &str) -> String {
+    match value.trim().strip_prefix('@') {
+        Some(path) => std::fs::read_to_string(path.trim()).unwrap_or_else(|e| {
+            tracing::warn!(path, error = %e, "VICTORY_SKIP_PIPELINES: the file cannot be read");
+            String::new()
+        }),
+        None => value.to_owned(),
+    }
+}
+
 /// Shader hashes as printed in the pipeline diagnostics.
 #[cfg(all(windows, feature = "diagnostics"))]
 fn parse_skip_hashes(value: &str) -> Vec<String> {
     value
-        .split(',')
+        .split(|c: char| c == ',' || c == '\n')
         .map(str::trim)
         .filter(|hash| !hash.is_empty())
         .filter_map(|hash| {
@@ -497,7 +511,7 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
 fn skipped_shader(p: &Pipeline) -> Option<&str> {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     let hashes = HASHES.get_or_init(|| {
-        let value = std::env::var("VICTORY_SKIP_PIPELINES").unwrap_or_default();
+        let value = skip_source(&std::env::var("VICTORY_SKIP_PIPELINES").unwrap_or_default());
         parse_skip_hashes(&value)
     });
     if hashes.is_empty() {
@@ -795,6 +809,24 @@ pub fn save_pipeline_cache() {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    #[test]
+    fn skip_hashes_from_a_file_one_per_line_or_commas() {
+        let path = std::env::temp_dir().join(format!("victory-skip-{}.txt", std::process::id()));
+        std::fs::write(&path, "0123456789abcdef
+0011223344556677,
+  ffeeddccbbaa9988  
+").unwrap();
+        let value = format!("@{}", path.display());
+        let got = super::parse_skip_hashes(&super::skip_source(&value));
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(got, ["0123456789abcdef", "0011223344556677", "ffeeddccbbaa9988"]);
+        // A missing file is an empty list, not a crash.
+        assert!(super::parse_skip_hashes(&super::skip_source("@Z:\no-such-file-victory.txt")).is_empty());
+        // Plain values are used as they are.
+        assert_eq!(super::parse_skip_hashes(&super::skip_source("0123456789abcdef")), ["0123456789abcdef"]);
+    }
+
     #[cfg(all(windows, feature = "diagnostics"))]
     #[test]
     fn skip_hashes_accepts_full_hashes_only() {
