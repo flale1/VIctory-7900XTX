@@ -138,6 +138,16 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
     ok.then_some(m.ullAvailPhys)
 }
 
+/// `long` milliseconds, or [`LOW_RAM_KEPT_MS`] with `VICTORY_LOW_RAM` on
+/// ([`crate::low_ram`]): a short keep, so that what the PC's memory holds
+/// for it goes back sooner, at the price of making and uploading it again.
+fn kept_ms(long: u64, low: bool) -> u64 {
+    if low { LOW_RAM_KEPT_MS } else { long }
+}
+
+/// The keep time of [`kept_ms`] with `VICTORY_LOW_RAM` on.
+const LOW_RAM_KEPT_MS: u64 = 15_000;
+
 /// How long host copies of textures the title fills must have been idle to
 /// be let go, in milliseconds, and how many bytes of them go at most (the
 /// longest idle first): none but those of ten minutes while what is in use
@@ -150,6 +160,10 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
 /// on: 61,000 of them in the first 300 s of session play-1125-0203, at 78 to
 /// 80 %, of which 13,000 were made and uploaded again.)
 pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
+    vram_keep_for(budget, used, crate::low_ram::low_ram())
+}
+
+fn vram_keep_for(budget: u64, used: u64, low: bool) -> (u64, u64) {
     const KEPT_MS: u64 = 600_000;
     const IDLE_MS: u64 = 5_000;
     const SHORT_MS: u64 = 1_500;
@@ -158,7 +172,7 @@ pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
     }
     let share = |percent: u64| budget / 100 * percent;
     if used < share(88) {
-        (KEPT_MS, u64::MAX)
+        (kept_ms(KEPT_MS, low), u64::MAX)
     } else if used < share(95) {
         (IDLE_MS, used - share(85))
     } else {
@@ -177,10 +191,10 @@ pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
 pub(crate) fn vram_idle_ms(video_memory: Option<[u64; 4]>) -> u64 {
     static KEEP: OnceLock<bool> = OnceLock::new();
     let keep = *KEEP.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_KEEP").is_none_or(|v| v != "0"));
-    vram_idle_for(video_memory, keep)
+    vram_idle_for(video_memory, keep, crate::low_ram::low_ram())
 }
 
-fn vram_idle_for(video_memory: Option<[u64; 4]>, keep: bool) -> u64 {
+fn vram_idle_for(video_memory: Option<[u64; 4]>, keep: bool, low: bool) -> u64 {
     const KEPT_MS: u64 = 600_000;
     const LONG_MS: u64 = 30_000;
     const NORMAL_MS: u64 = 5_000;
@@ -202,7 +216,7 @@ fn vram_idle_for(video_memory: Option<[u64; 4]>, keep: bool) -> u64 {
     } else if used_pct >= 68 {
         LONG_MS
     } else {
-        KEPT_MS
+        kept_ms(KEPT_MS, low)
     }
 }
 
@@ -376,14 +390,18 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     };
-    ram_idle_for(effective, keep_freed() && !crate::residency::limited_host_ram())
+    ram_idle_for(
+        effective,
+        keep_freed() && !crate::residency::limited_host_ram(),
+        crate::low_ram::low_ram(),
+    )
 }
 
-fn ram_idle_for(avail_phys: Option<u64>, keep: bool) -> u64 {
+fn ram_idle_for(avail_phys: Option<u64>, keep: bool, low: bool) -> u64 {
     const GIB: u64 = 1024 * 1024 * 1024;
     const KEPT_MS: u64 = 300_000;
     if keep && avail_phys.is_some_and(|avail| avail >= 12 * GIB) {
-        return KEPT_MS;
+        return kept_ms(KEPT_MS, low);
     }
     const NORMAL_MS: u64 = 10_000;
     const MODERATE_MS: u64 = 5_000;
@@ -10770,8 +10788,8 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
 
     #[test]
     fn vram_idle_ms_scales_with_pressure() {
-        let vram_idle_ms = |memory| super::vram_idle_for(memory, false);
-        let keeps = |memory| super::vram_idle_for(memory, true);
+        let vram_idle_ms = |memory| super::vram_idle_for(memory, false, false);
+        let keeps = |memory| super::vram_idle_for(memory, true, false);
         let gib = 1024 * 1024 * 1024;
         assert_eq!(keeps(Some([100, 67, 0, 0])), 600_000);
         assert_eq!(keeps(Some([100, 68, 0, 0])), 30_000);
@@ -10795,22 +10813,24 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
 
     #[test]
     fn textures_are_kept_while_the_card_has_room() {
-        use super::vram_keep;
+        use super::vram_keep_for;
         let gib = 1 << 30;
-        assert_eq!(vram_keep(100 * gib, 87 * gib).0, 600_000);
+        assert_eq!(vram_keep_for(100 * gib, 87 * gib, false).0, 600_000);
+        assert_eq!(vram_keep_for(100 * gib, 87 * gib, true).0, 15_000);
         // Past it: the longest idle ones, enough to come down to 85 %.
-        let (ms, bytes) = vram_keep(100 * gib, 90 * gib);
+        let (ms, bytes) = vram_keep_for(100 * gib, 90 * gib, false);
         assert_eq!((ms, bytes), (5_000, 5 * gib));
-        assert_eq!(vram_keep(100 * gib, 120 * gib), (1_500, 35 * gib));
-        assert_eq!(vram_keep(0, 7).0, 5_000);
+        assert_eq!(vram_keep_for(100 * gib, 120 * gib, false), (1_500, 35 * gib));
+        assert_eq!(vram_keep_for(0, 7, false).0, 5_000);
     }
 
     #[test]
     fn ram_idle_ms_scales_with_pressure() {
-        let ram_idle_ms = |avail| super::ram_idle_for(avail, false);
-        assert_eq!(super::ram_idle_for(Some(12 << 30), true), 300_000);
-        assert_eq!(super::ram_idle_for(Some((12 << 30) - 1), true), 10_000);
-        assert_eq!(super::ram_idle_for(None, true), 10_000);
+        let ram_idle_ms = |avail| super::ram_idle_for(avail, false, false);
+        assert_eq!(super::ram_idle_for(Some(12 << 30), true, false), 300_000);
+        assert_eq!(super::ram_idle_for(Some((12 << 30) - 1), true, false), 10_000);
+        assert_eq!(super::ram_idle_for(None, true, false), 10_000);
+        assert_eq!(super::ram_idle_for(Some(12 << 30), true, true), 15_000);
         let gib = 1024 * 1024 * 1024;
         // Normal (>= 4 GiB)
         assert_eq!(ram_idle_ms(Some(8 * gib)), 10_000);
