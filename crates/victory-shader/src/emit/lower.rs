@@ -6453,6 +6453,53 @@ impl<'a> Lower<'a> {
         Ok(Some(n))
     }
 
+    /// The size dwords (1 to 3) of a 2D texture's descriptor loaded at `site` that no
+    /// instruction reads as a descriptor, rebuilt from the host view as the image path
+    /// rebuilds it: width - 1 across dwords 1 and 2, height - 1 in dword 2, the last level
+    /// in dword 3. The other dwords have no value. Port of Corgansm/victory-corgi 53e7682.
+    fn image_size_only(&mut self, inst: &Inst, site: Site, code: u8, count: u32) -> Result<(), Why> {
+        const OTHER: Why = "a descriptor's address or format read as data";
+        let src = Source::Loaded { load: site, first: 0 };
+        let h = self.handle(site, &src, false, (2, 0x409))?;
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+        let mip = self.s.m.i32(0);
+        let d = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
+        let one = self.s.m.i32(1);
+        let field = |l: &mut Self, k: u32| {
+            let x = l.s.m.extract(c, d, k);
+            l.s.m.bin(c, Bin::Sub, x, one)
+        };
+        let (w, height, levels) = (field(self, 0), field(self, 1), field(self, 3));
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let (k30, k2, k14, k16, mask) = (k(self, 30), k(self, 2), k(self, 14), k(self, 16), k(self, 0x3FFF));
+        let d1 = self.s.m.bin(c, Bin::Shl, w, k30);
+        let hi = self.s.m.bin(c, Bin::LShr, w, k2);
+        let hi = self.s.m.bin(c, Bin::And, hi, mask);
+        let ht = self.s.m.bin(c, Bin::Shl, height, k14);
+        let d2 = self.s.m.bin(c, Bin::Or, hi, ht);
+        // identity swizzle, type 2D (9 at bit 28)
+        let base = k(self, 0xFAC | 9 << 28);
+        let last = self.s.m.bin(c, Bin::Shl, levels, k16);
+        let d3 = self.s.m.bin(c, Bin::Or, base, last);
+        for n in 0..count {
+            let reg = Reg::S(code + n as u8);
+            match n {
+                1 => self.write(inst, reg, d1, None),
+                2 => self.write(inst, reg, d2, None),
+                3 => self.write(inst, reg, d3, None),
+                _ => {
+                    if let Some(v) = inst.write(reg) {
+                        self.vals.insert(v, Val::Missing(OTHER));
+                        self.stale.insert(v);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn descriptor_data(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
         const OTHER: Why = "a descriptor's address or format read as data";
         let Fields::Smem {
@@ -6586,6 +6633,20 @@ impl<'a> Lower<'a> {
                     }
                 }
                 return Ok(());
+            }
+            // An image descriptor (8 dwords) picked from the heap by an index whose only
+            // reads are of its size fields (dwords 1 to 3), which no image instruction reads
+            // through: the code takes a texture's size this way (port of Corgansm/victory-corgi
+            // 53e7682, 7d0f14ce and three more; GTA VI's material pixel shaders).
+            if count == 8 {
+                let read = |k: u32| {
+                    inst.write(Reg::S(code + k as u8)).is_some_and(|v| {
+                        self.x.p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.reads.iter().any(|r| r.1 == v))
+                    })
+                };
+                if (0..count).all(|k| (1..=3).contains(&k) || !read(k)) {
+                    return self.image_size_only(inst, site, code, count);
+                }
             }
             if std::env::var_os("VICTORY_DESC_WHY").is_some() {
                 eprintln!(
