@@ -1126,7 +1126,7 @@ fn lds_meetings(p: &crate::ir::Program, st: &Structured, all: &[bool]) -> Option
     let flags_on = std::env::var_os("VICTORY_LDS_FLAGS").is_none_or(|v| v != "0");
     for r in (0..n).filter(|&r| reads[r] && writes[r]).collect::<Vec<_>>() {
         let blocks: Vec<usize> = (0..n).filter(|&b| !all[b] && find(&mut region, b) == r).collect();
-        if !(flags_on && lds_flag_region(p, st, &blocks)) {
+        if !(flags_on && lds_flag_region(p, st, &blocks)) && !LOOSE_LDS.get() {
             return None;
         }
     }
@@ -1470,6 +1470,8 @@ thread_local! {
     static LOCAL_WAVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_local_waves_any`].
     static LOCAL_ANY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_loose_lds`].
+    static LOOSE_LDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// As [`with_local_waves`], with every other use of a lane mask as a number
@@ -1483,6 +1485,20 @@ pub(super) fn with_local_waves_any<R>(f: impl FnOnce() -> R) -> R {
     let was = LOCAL_ANY.replace(true);
     let r = with_local_waves(f);
     LOCAL_ANY.set(was);
+    r
+}
+
+/// Runs `f` with LDS that two host waves of one console wave both read and write inside
+/// one lane-branch region taken without a barrier between them there ([`lds_meetings`]):
+/// the host waves still meet around the region and before each access in code every lane
+/// runs, but an access inside the region may see the other half-wave's write early or late.
+/// Approximate, and only the last resort on a host of 32-lane waves, which refuses the
+/// `WaveSize(64)` such a program otherwise keeps (D3D12: "Shader wants wave lane count of
+/// 64 but maximum wave lane count for device is 32"). Port of Corgansm/victory-corgi 53e7682.
+pub(super) fn with_loose_lds<R>(f: impl FnOnce() -> R) -> R {
+    let was = LOOSE_LDS.replace(true);
+    let r = f();
+    LOOSE_LDS.set(was);
     r
 }
 

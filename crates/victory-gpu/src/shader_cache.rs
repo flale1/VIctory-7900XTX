@@ -66,6 +66,8 @@ fn build() -> [u8; 32] {
             "VICTORY_BVH_MISS",
             // LOCAL: colours and image stores with NaN made 0.
             "VICTORY_NAN_SCRUB",
+            // LOCAL (Corgansm/victory-corgi 53e7682): approximate LDS on 32-lane hosts, off by default.
+            "VICTORY_WAVE_LOOSE_LDS",
             // LOCAL (fxceless #1216): constant buffer slots marked.
             "VICTORY_CONSTANT_MARKS",
             "VICTORY_WAVE_WIDE",
