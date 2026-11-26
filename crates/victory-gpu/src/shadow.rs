@@ -5213,13 +5213,16 @@ const WINDOW: u64 = 4 << 20;
 /// window ends nearer to what is read. An ask without a length keeps the
 /// 4 MiB grid whatever is set: a root view reads from its address to its
 /// window's end, and mesh streams bound that way reach megabytes.
-/// shortcut: the default stays 4 MiB until a run with the memory line's
+/// shortcut: the default stays 4 MiB (1 MiB with `VICTORY_LOW_RAM`) until a run with the memory line's
 /// window counts has shown what the finer grids give; the same memory
 /// asked for with different ranges then lies in more than one window.
 fn window() -> u64 {
     static GRID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *GRID.get_or_init(|| {
         let kb = std::env::var("VICTORY_WINDOW_KB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        // With VICTORY_LOW_RAM on (crate::low_ram) and no VICTORY_WINDOW_KB: a
+        // 1 MiB grid, so that a window ends nearer to what is read.
+        let kb = kb.or(crate::low_ram::low_ram().then_some(1024));
         grid(kb)
     })
 }
