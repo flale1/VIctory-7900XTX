@@ -94,7 +94,8 @@ fn l3_of_sets() -> Vec<(u32, u32)> {
 }
 
 /// Whether the cores of the largest last-level cache count as the fast
-/// ones where all cores are of one class (`VICTORY_CACHE_CORES=0`: not).
+/// ones where all cores are of one class (`VICTORY_CACHE_CORES=1`: on; off by
+/// default, since the processor of a PC is not known to have such caches).
 /// On a processor with two core complexes of which one has the stacked cache
 /// (Ryzen 7900X3D, 7950X3D, 9900X3D, 9950X3D) every core reports the same
 /// efficiency class, so nothing was asked for: our threads ran on either
@@ -107,7 +108,7 @@ fn cache_cores() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CACHE_CORES").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CACHE_CORES").is_some_and(|v| v == "1"))
 }
 
 /// The sets of the fastest class, if there are slower ones too.
