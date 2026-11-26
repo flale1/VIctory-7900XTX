@@ -666,7 +666,8 @@ impl HostPipeline {
             let pso = match made {
                 Ok(pso) => pso,
                 Err(e) => {
-                    tracing::warn!(error = %e, ?shaders, "host pipeline refused");
+                    // The stage and the byte size name which program the host took (0x80070057 is E_INVALIDARG).
+                    tracing::warn!(error = %e, ?shaders, stage = "compute", code_bytes = code_bytes(&code(0)).len(), "host pipeline refused");
                     host.log_messages();
                     return None;
                 }
@@ -825,7 +826,8 @@ impl HostPipeline {
         let pso = match made {
             Ok(pso) => pso,
             Err(e) => {
-                tracing::warn!(error = %e, ?shaders, "host pipeline refused");
+                // The stage names which program the host took (0x80070057 is E_INVALIDARG).
+                tracing::warn!(error = %e, ?shaders, stage = "graphics", rect_geometry = rect_gs.is_some(), "host pipeline refused");
                 host.log_messages();
                 return None;
             }
