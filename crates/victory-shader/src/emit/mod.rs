@@ -413,16 +413,29 @@ pub struct UserData {
 /// numbers they compute (`lower::with_mask_ops_on_numbers`), and only such
 /// a program: with that on for every program, 69 compute programs that
 /// already translated came out changed (`CS_RaytracingResolve`, ...).
+thread_local! {
+    /// Which second try made the last [`translate`] on this thread (`VICTORY_WAVE_WHY` log).
+    static LAST_FORM: std::cell::Cell<&'static str> = const { std::cell::Cell::new("plain") };
+}
+
+/// The form the last [`translate`] on this thread settled on: `plain`, `first-half pairs`
+/// or `mask ops on numbers`.
+pub fn last_form() -> &'static str {
+    LAST_FORM.get()
+}
+
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
-    match translate_plain(container) {
+    let (result, form) = match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
-            lower::with_first_half_pairs(|| translate_plain(container))
+            (lower::with_first_half_pairs(|| translate_plain(container)), "first-half pairs")
         }
         Err(ShaderError::Unsupported { what, .. }) if what == lower::MASK_ELSEWHERE => {
-            lower::with_mask_ops_on_numbers(|| translate_plain(container))
+            (lower::with_mask_ops_on_numbers(|| translate_plain(container)), "mask ops on numbers")
         }
-        other => other,
-    }
+        other => (other, "plain"),
+    };
+    LAST_FORM.set(form);
+    result
 }
 
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
