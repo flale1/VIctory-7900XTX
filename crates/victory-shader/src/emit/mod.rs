@@ -416,6 +416,10 @@ pub struct UserData {
 thread_local! {
     /// Which second try made the last [`translate`] on this thread (`VICTORY_WAVE_WHY` log).
     static LAST_FORM: std::cell::Cell<&'static str> = const { std::cell::Cell::new("plain") };
+    /// The WaveSize the last emitted program declared (None: either wave) and, when
+    /// `VICTORY_WAVE_WHY` is set, why it keeps 64-lane waves (`lower`'s WAVE64-WHY reasons).
+    static LAST_DECLARED: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    static LAST_WHY: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 
 /// The form the last [`translate`] on this thread settled on: `plain`, `first-half pairs`
@@ -424,7 +428,24 @@ pub fn last_form() -> &'static str {
     LAST_FORM.get()
 }
 
+/// The WaveSize the last translated program declared, `None` when it declares none.
+pub fn last_declared_wave() -> Option<u32> {
+    LAST_DECLARED.get()
+}
+
+/// The reasons the last translated program keeps 64-lane waves (`VICTORY_WAVE_WHY`), or empty.
+pub fn last_why() -> String {
+    LAST_WHY.with(|w| w.borrow().clone())
+}
+
+/// Records why a program keeps 64-lane waves, for [`last_why`] (`lower` calls it).
+pub(crate) fn set_last_why(why: String) {
+    LAST_WHY.with(|w| *w.borrow_mut() = why);
+}
+
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    LAST_DECLARED.set(None);
+    LAST_WHY.with(|w| w.borrow_mut().clear());
     let (result, form) = match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             (lower::with_first_half_pairs(|| translate_plain(container)), "first-half pairs")
@@ -978,6 +999,7 @@ fn emit_program(
         mesh_stride,
     })?;
     let wave_size = l.wave_size;
+    LAST_DECLARED.set(wave_size);
     let shader = HostShader {
         stage: native.stage,
         dxil: l.dxil,

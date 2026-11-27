@@ -1984,7 +1984,9 @@ impl<'a> Lower<'a> {
                         }
                     }
                     why.sort_unstable();
-                    eprintln!("WAVE64-WHY group={group} lds={} [{}]", s.lds_dwords > 0, why.join(", "));
+                    let text = format!("group={group} lds={} [{}]", s.lds_dwords > 0, why.join(", "));
+                    super::set_last_why(text.clone());
+                    eprintln!("WAVE64-WHY {text}");
                 }
             }
             if wave == 32 && x.native.wave64 {

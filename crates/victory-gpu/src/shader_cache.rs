@@ -149,8 +149,15 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
                 Ok(s) => format!("translated {:?}", s.stage),
                 Err(e) => format!("refused: {e}"),
             };
+            // declared_wave: the WaveSize the output declares (64, 32, or none: either);
+            // why: the reasons it keeps 64-lane waves on a host of 32 (`VICTORY_WAVE_WHY`).
+            let declared = match victory_shader::emit::last_declared_wave() {
+                Some(n) => n.to_string(),
+                None => "none".to_owned(),
+            };
+            let why = victory_shader::emit::last_why();
             eprintln!(
-                "WAVE64-PROGRAM {} form={} host_wave={} result={outcome}",
+                "WAVE64-PROGRAM {} form={} host_wave={} declared_wave={declared} result={outcome} why=[{why}]",
                 &hash[..16],
                 victory_shader::emit::last_form(),
                 victory_shader::emit::host_settings()[0]
