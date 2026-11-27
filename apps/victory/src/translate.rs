@@ -247,7 +247,10 @@ pub fn run(
     let paths = crate::default_paths(paths)?;
     // `VICTORY_HOST_MAX_WAVE=32`: translate as for a host whose waves have
     // at most 32 lanes (as the runtime does on such a card).
-    if let Some(n) = std::env::var("VICTORY_HOST_MAX_WAVE").ok().and_then(|v| v.parse().ok()) {
+    if let Some(n) = ["VICTORY_HOST_MAX_WAVE", "VICTORY_HOST_WAVE"]
+        .iter()
+        .find_map(|k| std::env::var(k).ok().and_then(|v| v.parse().ok()))
+    {
         victory_shader::emit::set_host_max_wave(n);
     }
     // `VICTORY_HOST_RDNA=1`: as for an AMD RDNA card (`VICTORY_RDNA_FLOAT`).
@@ -451,6 +454,9 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     for (why, (n, hash)) in failed {
         println!("  {n:>5}  {why}  (e.g. {hash})");
     }
+    // The cache key the run must match (`shader_cache::build`): compare with the run's WARN line.
+    let [wave, views, raw, rdna] = victory_shader::emit::host_settings();
+    println!("host key: waves of {wave}, view limit {views}, raw views {raw}, rdna {rdna}");
     Ok(())
 }
 
