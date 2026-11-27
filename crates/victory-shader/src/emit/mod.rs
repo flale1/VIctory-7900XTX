@@ -419,6 +419,8 @@ thread_local! {
     /// The WaveSize the last emitted program declared (None: either wave) and, when
     /// `VICTORY_WAVE_WHY` is set, why it keeps 64-lane waves (`lower`'s WAVE64-WHY reasons).
     static LAST_DECLARED: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    /// A widened form ("widen", "wave-wide branches") that produced the last translation, if any.
+    static WIDENED: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
     static LAST_WHY: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 
@@ -445,6 +447,7 @@ pub(crate) fn set_last_why(why: String) {
 
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     LAST_DECLARED.set(None);
+    WIDENED.set(None);
     LAST_WHY.with(|w| w.borrow_mut().clear());
     let (result, form) = match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
@@ -455,6 +458,8 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
         }
         other => (other, "plain"),
     };
+    // A widened form that succeeded wins over the retry label (`VICTORY_WAVE_WHY` log).
+    let form = if result.is_ok() { WIDENED.get().unwrap_or(form) } else { form };
     LAST_FORM.set(form);
     result
 }
@@ -698,6 +703,9 @@ pub fn emit(
                     if let Some(base) = bases.into_iter().flatten().next() {
                         let again = widen(c, native, base, why, driver_loop);
                         report("wave-wide branches", &again);
+                        if again.is_ok() {
+                            WIDENED.set(Some("wave-wide branches"));
+                        }
                         if done(&again) {
                             return again.map(|(shader, _)| shader);
                         }
@@ -779,7 +787,10 @@ pub fn emit(
         {
             let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some(), false);
             match again {
-                Ok(_) => again,
+                Ok(_) => {
+                    WIDENED.set(Some("widen"));
+                    again
+                }
                 Err(_) => emit_program(c, native, p, st, io, res),
             }
         }
