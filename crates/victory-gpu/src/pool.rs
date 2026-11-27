@@ -46,7 +46,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     // Texture blocks are the card's memory: the PC's being short is no reason
     // to give them back (884 MB of them were free under pressure, and blocks
     // let go were made again). Staging blocks are the PC's, and follow it.
-    let limit = spares(memory, crate::host::keep_freed());
+    let limit = spares(memory, crate::host::keep_freed(), textures_kept());
     SPARES.store(limit, Ordering::Relaxed);
     let tick = now();
     // A full pool can become idle while another subsystem needs the VRAM.
@@ -60,17 +60,35 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         } else if pressure {
             1
         } else {
-            spares(memory, crate::host::keep_freed() && !pressure)
+            spares(memory, crate::host::keep_freed() && !pressure, staging_kept())
         };
         pool.reclaim(tick, staging_limit, true);
     }
 }
 
-fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
+fn spares(memory: Option<[u64; 4]>, keep: bool, kept: usize) -> usize {
     match memory {
-        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
+        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => kept,
         _ => SPARE,
     }
+}
+
+/// Empty texture blocks kept while the card has room: [`SPARE_KEPT`] (4 GiB),
+/// or 8 blocks (512 MiB) with `VICTORY_LOW_RAM` on ([`crate::low_ram`]).
+/// `VICTORY_POOL_SPARE_KEPT=<blocks>` sets it, for trying other numbers.
+fn textures_kept() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_POOL_SPARE_KEPT")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(if crate::low_ram::low_ram() { 8 } else { SPARE_KEPT })
+    })
+}
+
+/// The same for staging blocks: [`STAGING_KEPT`], or 4 with `VICTORY_LOW_RAM` on.
+fn staging_kept() -> usize {
+    if crate::low_ram::low_ram() { 4 } else { STAGING_KEPT }
 }
 
 /// Milliseconds until a piece given back is used again. (It was three
