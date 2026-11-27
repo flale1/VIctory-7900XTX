@@ -3639,6 +3639,13 @@ impl RelayBack {
     }
 }
 
+/// Whether a landing gives its flights' dynamic descriptor slots back before
+/// its copies (`VICTORY_EARLY_TABLES=0`: after them).
+fn early_tables() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EARLY_TABLES").is_none_or(|v| v != "0"))
+}
+
 /// For the frame-rate line, with [`late`]: what the line of flights did
 /// per frame since the last one.
 fn late_line(frames: f64) {
@@ -3654,6 +3661,20 @@ fn late_line(frames: f64) {
                 r[1],
                 r[2] / 1000.0,
                 if room_wait() { "on" } else { "off" }
+            );
+        }
+        {
+            let f = &crate::draw::FRESH;
+            let take = |i: usize| f[i].swap(0, Ordering::Relaxed) as f64 / frames;
+            let (cbv, cbv_slots, other, other_slots, known) = (take(0), take(1), take(2), take(3), take(5));
+            let (past, past_slots) = (take(7), take(8));
+            tracing::info!(
+                "tables made afresh in dynamic slots per frame: {cbv:.0} with a constant buffer in {cbv_slots:.0} slots, {other:.0} without one in {other_slots:.0} slots; of both {past:.0} end past the host heap's title slots in {past_slots:.0} slots; {known:.0} found made in their list already; the highest title slot one ended at {} of {} the host heap holds of the title's; the fewest dynamic slots free at an ask {} of {} (VICTORY_EARLY_TABLES: {})",
+                f[4].load(Ordering::Relaxed),
+                f[6].load(Ordering::Relaxed),
+                crate::descriptor::host::LEAST_FREE.swap(u64::MAX, Ordering::Relaxed) as i64,
+                crate::descriptor::host::DYNAMIC,
+                if early_tables() { "on" } else { "off" }
             );
         }
         if let Some((refused, free, run, longest, most_free)) = crate::descriptor::host::refused_dynamic() {
@@ -4936,8 +4957,23 @@ impl Host {
     /// then, in the line's order, each flight's read-backs, its
     /// bottom-of-pipe writes and the fence signals behind it. Title memory
     /// is complete before the title is told anything.
-    fn relay_land(&self, items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
+    fn relay_land(&self, mut items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
         let landing = std::time::Instant::now();
+        // The card has run these flights (their fences were past when they
+        // were taken off the line): their lists' dynamic descriptor slots go
+        // back now, not after the landing's copies, which take 20 to 200 ms
+        // a frame while draws of the next frame find no slots (session of
+        // 2026-11-26: 100,000 slots a frame out of 262,144).
+        // `VICTORY_EARLY_TABLES=0`: after the landing, as before.
+        if early_tables() {
+            for item in &mut items {
+                if let Late::Run(flight) = item {
+                    for detached in &mut flight.lists {
+                        detached.release_tables();
+                    }
+                }
+            }
+        }
         let mut stage = crate::timeline::span("landing: what is to be looked through");
         {
             let flights: Vec<&Flight> = items

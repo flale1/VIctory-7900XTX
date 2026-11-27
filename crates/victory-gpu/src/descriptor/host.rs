@@ -1738,6 +1738,10 @@ fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 /// asked for, the longest run asked for, the most slots free at one.
 static REFUSED: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
+/// The fewest dynamic slots free at an ask since the last frame-rate line
+/// (`u64::MAX`: none asked for); taken by that line.
+pub(crate) static LEAST_FREE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
 /// [`REFUSED`], taken: refusals, the mean of the slots free at them, the
 /// mean run asked for, the longest run, the most free; and the dynamic
 /// slots of a view heap of this host.
@@ -1792,6 +1796,7 @@ impl HostHeap {
             // For the frame-rate line: how many slots were free when a run
             // of `n` was not found (many free: the free ones lie scattered).
             let free = u64::from(self.free.load(std::sync::atomic::Ordering::Relaxed));
+            LEAST_FREE.fetch_min(free, std::sync::atomic::Ordering::Relaxed);
             REFUSED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             REFUSED[1].fetch_add(free, std::sync::atomic::Ordering::Relaxed);
             REFUSED[2].fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
@@ -1808,6 +1813,10 @@ impl HostHeap {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
         taken[first..first + n].fill(true);
+        LEAST_FREE.fetch_min(
+            u64::from(self.free.load(std::sync::atomic::Ordering::Relaxed)).saturating_sub(n as u64),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
         *next = ((first + n) % end) as u32;
         Some(self.count + first as u32)

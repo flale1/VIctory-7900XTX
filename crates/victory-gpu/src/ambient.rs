@@ -112,6 +112,14 @@ fn air() -> f32 {
     })
 }
 
+/// Whether light the title's program left that is magenta (green under half
+/// of the lesser of red and blue) counts as none (`VICTORY_AMBIENT_MAGENTA=1`;
+/// off by default, not measured here yet): 1.0 or 0.0, for the shader.
+fn magenta() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| if std::env::var_os("VICTORY_AMBIENT_MAGENTA").is_some_and(|v| v == "1") { 1.0 } else { 0.0 })
+}
+
 /// Strength and radius of the creases' shade.
 fn shade() -> [f32; 2] {
     static SET: OnceLock<[f32; 2]> = OnceLock::new();
@@ -137,7 +145,7 @@ const SOURCE: &str = r#"
 cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
-    float follow; float most; float air; float unused;
+    float follow; float most; float air; float magenta;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -321,6 +329,11 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
     float3 was = unpack(light[p]);
+    // (`VICTORY_AMBIENT_MAGENTA=1`.) What the program left with far less green
+    // than red and blue is not light: beloooo's filter (VIctory-Belobug-AMD,
+    // e942896, GPL-3.0-or-later), there against "magenta garbage probes" and
+    // the magenta foliage they give. Under test here for the purple trees.
+    if (magenta > 0.0 && was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
     float top = max(dot(found, LUMA) * most, 1e-6);
@@ -461,6 +474,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[8] = 0.04f32.to_bits();
     words[9] = 4.0f32.to_bits();
     words[10] = air().to_bits();
+    words[11] = magenta().to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states

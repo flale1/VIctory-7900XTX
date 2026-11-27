@@ -809,6 +809,14 @@ pub(crate) static HEAP_TEXTURES_QUEUE: [AtomicU64; 5] = [const { AtomicU64::new(
 pub(crate) static HEAP_TEXTURES_PARTLY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
+/// Tables asked for afresh in dynamic slots since the last frame-rate line
+/// ([`State::tables`]): with a constant buffer, their slots; without one
+/// (past the host heap's title slots), their slots; the highest title slot
+/// such a table ended at (since the start); tables found made in their list
+/// already; the host heap's title slots; of all of them, those that end past
+/// the host heap's title slots, and their slots.
+pub(crate) static FRESH: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
 /// Marks the last traced draw as not run on the host.
 #[cfg(feature = "diagnostics")]
 fn dropped(pipeline: usize) {
@@ -3712,6 +3720,7 @@ impl State {
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
             if let Some(known) = self.fresh_tables.get_mut(&key) {
+                FRESH[5].fetch_add(1, Ordering::Relaxed);
                 let first = known.first;
                 // This reader had it brought up to date, and nothing in the
                 // list changed since: nothing to do again.
@@ -3761,6 +3770,18 @@ impl State {
                 }
                 made.push((slot, first * 32));
                 continue;
+            }
+            {
+                let end = heap.index(table).map_or(0, |i| u64::from(i) + u64::from(n));
+                let at = if group.has_cbv { 0 } else { 2 };
+                FRESH[at].fetch_add(1, Ordering::Relaxed);
+                FRESH[at + 1].fetch_add(u64::from(n), Ordering::Relaxed);
+                FRESH[4].fetch_max(end, Ordering::Relaxed);
+                FRESH[6].store(u64::from(host.count()), Ordering::Relaxed);
+                if end > u64::from(host.count()) {
+                    FRESH[7].fetch_add(1, Ordering::Relaxed);
+                    FRESH[8].fetch_add(u64::from(n), Ordering::Relaxed);
+                }
             }
             let Some(first) = host.dynamic(n).or_else(|| crate::host::room_after_landings(|| host.dynamic(n))) else {
                 // No room: the draw must not run with the title's own
