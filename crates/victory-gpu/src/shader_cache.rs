@@ -112,7 +112,11 @@ pub(crate) fn translation() -> [u8; 32] {
 /// not translate. The host is opened first, as a run does: what the card
 /// can do decides the form of some programs.
 pub fn precompile(container: &[u8]) -> Result<bool, String> {
-    let _ = crate::host::host();
+    // Without a host device the key would hold the widest wave 0 and a view limit
+    // the run never uses: nothing is cached then (the run keys by the real card).
+    if crate::host::host().is_none() {
+        return Err("no host D3D12 device: not cached (the key would not match the run)".to_owned());
+    }
     let misses = MISSES.load(Ordering::Relaxed);
     host_shader(container)?;
     // (Counts other threads' misses too: the caller only adds them up.)
