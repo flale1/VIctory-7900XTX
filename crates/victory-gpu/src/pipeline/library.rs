@@ -575,6 +575,10 @@ pub(crate) fn save(now: bool) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
+    // Once the disk is full (ERROR_DISK_FULL) no later save of this run can succeed: stop trying.
+    if DISK_FULL.load(Ordering::Relaxed) {
+        return;
+    }
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
         if !now && last.is_some_and(|t| t.elapsed() < SAVE_EVERY) {
@@ -606,7 +610,15 @@ pub(crate) fn save(now: bool) {
             let size = unsafe { library.library.GetSerializedSize() };
             let _call = call("serialise", "the whole library");
             if let Err(e) = serialise(&library.library, &tmp, size) {
-                tracing::warn!(error = %e, "host pipeline library not serialised");
+                if e.raw_os_error() == Some(ERROR_DISK_FULL) {
+                    DISK_FULL.store(true, Ordering::Relaxed);
+                    tracing::warn!(
+                        error = %e,
+                        "host pipeline library not saved any more in this run: the disk is full"
+                    );
+                } else {
+                    tracing::warn!(error = %e, "host pipeline library not serialised");
+                }
                 let _ = std::fs::remove_file(&tmp);
                 return;
             }
@@ -743,6 +755,12 @@ pub(crate) fn note_time(key: &str, ms: u64) {
 /// Title pipeline keys requested by draws or dispatches (this run and the last).
 static USED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 static USED_CHANGED: AtomicBool = AtomicBool::new(false);
+
+/// Set once a save failed for lack of disk space (Windows `ERROR_DISK_FULL`, 112): the library
+/// is then not written again in this run.
+static DISK_FULL: AtomicBool = AtomicBool::new(false);
+/// `ERROR_DISK_FULL` (winerror.h).
+const ERROR_DISK_FULL: i32 = 112;
 
 fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
     let mut used = USED.lock().unwrap_or_else(|e| e.into_inner());
