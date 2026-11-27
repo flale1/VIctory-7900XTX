@@ -100,7 +100,9 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                             (Some(why), Some((&n, after))) => {
                                 // The one it was at.
                                 println!("pipeline {n} {}: {why}", keys[n]);
-                                let _ = writeln!(lock(&bad_out), "{} {why}", keys[n]);
+                                // (With the fingerprint: a run leaves out those of its own
+                                // driver and translator alone, `VICTORY_WARM_BAD`.)
+                                let _ = writeln!(lock(&bad_out), "{} {fingerprint} {why}", keys[n]);
                                 lock(&state).2 += 1;
                                 rest = after;
                             }

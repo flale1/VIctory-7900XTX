@@ -383,7 +383,10 @@ pub(crate) fn dump_targets(frame: u64) {
         let texture = &copy.texture;
         // SAFETY: a live resource.
         let d = unsafe { texture.GetDesc() };
-        if d.SampleDesc.Count > 1 || d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+        // Textures of one and of three dimensions too (curves and colour
+        // tables the picture is graded through): the slices of the latter
+        // one under the other.
+        if d.SampleDesc.Count > 1 || !(2..=4).contains(&d.Dimension.0) {
             continue;
         }
         // Every submission has run; the dump's list moves it there and back.
@@ -441,7 +444,39 @@ fn dump_one(
             return;
         }
         let pitch = f.RowPitch as usize;
-        let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * f.Height as usize);
+        let (wide, high, deep) = (f.Width as usize, f.Height as usize, f.Depth.max(1) as usize);
+        let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * high * deep);
+        // The values themselves of a curve (one row of 32-bit floats) and of
+        // a colour table (a cube of 16-bit floats), which a picture scaled
+        // to eight bits does not tell apart from steps.
+        if high == 1 && deep == 1 && wide >= 256 && f.Format.0 == 41 {
+            let v: Vec<f32> = (0..wide)
+                .map(|x| f32::from_le_bytes(rows[x * 4..x * 4 + 4].try_into().unwrap_or([0; 4])))
+                .collect();
+            let mut distinct: Vec<u32> = v.iter().map(|x| x.to_bits()).collect();
+            distinct.sort_unstable();
+            distinct.dedup();
+            let (mut run, mut longest) = (1, 1);
+            for pair in v.windows(2) {
+                run = if pair[0].to_bits() == pair[1].to_bits() { run + 1 } else { 1 };
+                longest = longest.max(run);
+            }
+            let step = (wide / 64).max(1);
+            let some: Vec<f32> = v.iter().step_by(step).copied().collect();
+            let start: Vec<f32> = v.iter().take(40).copied().collect();
+            tracing::info!(?resource, frame, wide, distinct = distinct.len(), longest_run = longest, ?start, ?some, "curve texture values");
+        }
+        if d.Dimension.0 == 4 && f.Format.0 == 10 {
+            let at = |x: usize, y: usize, z: usize| {
+                let b = &rows[(z * high + y) * pitch + x * 8..][..8];
+                [0, 1, 2].map(|i| half(u16::from_le_bytes([b[2 * i], b[2 * i + 1]])))
+            };
+            let n = wide.min(high).min(deep);
+            let diagonal: Vec<[f32; 3]> = (0..n).map(|i| at(i, i, i)).collect();
+            let along_x: Vec<[f32; 3]> = (0..wide).map(|x| at(x, 0, 0)).collect();
+            let along_z: Vec<[f32; 3]> = (0..deep).map(|z| at(0, 0, z)).collect();
+            tracing::info!(?resource, frame, wide, high, deep, ?diagonal, ?along_x, ?along_z, "colour table values");
+        }
         // A 24-bit depth plane comes back as 32-bit words: which depth values
         // (low 24 bits) and which top bytes it holds, the most common first.
         if matches!(d.Format.0, 44..=47) {
@@ -462,12 +497,12 @@ fn dump_one(
             };
             tracing::info!(?resource, depths = ?most(depths), top_bytes = ?most(tops), "24-bit depth plane values (value, texels)");
         }
-        if let Some(rgba) = to_rgba(f.Format.0 as u32, f.Width as usize, f.Height as usize, pitch, rows) {
+        if let Some(rgba) = to_rgba(f.Format.0 as u32, wide, high * deep, pitch, rows) {
             let name = format!(
                 "frame-{frame}-{i:02}-{resource:?}-{}x{}-f{}",
                 d.Width, d.Height, d.Format.0
             );
-            save_as(&name, f.Width, f.Height, f.Width as usize * 4, false, &rgba);
+            save_as(&name, f.Width, (high * deep) as u32, wide * 4, false, &rgba);
         } else {
             tracing::info!(format = f.Format.0, ?resource, "target not dumped: format");
         }

@@ -201,6 +201,87 @@ fn sync_early() -> Option<std::time::Duration> {
 #[cfg(windows)]
 static SYNC_ROUNDS: (std::sync::Mutex<(u64, u64)>, std::sync::Condvar) = (std::sync::Mutex::new((0, 0)), std::sync::Condvar::new());
 
+/// Whether there is such a thread ([`begin_sync_heaps`] starts it).
+#[cfg(windows)]
+static SYNC_THREAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Every round of the thread's, asked for or not, by number: the last begun
+/// and the last ended (one thread makes them, one after another).
+#[cfg(windows)]
+static ROUND_BEGUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(windows)]
+static ROUND_ENDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A round was wished for by [`sync_mark`]: the thread makes one now, which
+/// nobody waits for.
+#[cfg(windows)]
+static ROUND_WISHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a submission's round is the first one begun after the title's
+/// submit call rather than one asked for when our thread comes to prepare it
+/// (`VICTORY_HEAP_SYNC_AHEAD=1`; off by default, not measured yet).
+///
+/// The submitting thread asks for a round when it begins a submission and
+/// stands waiting for it when the preparing is done: 8.7 ms a frame at the
+/// median on an i9-10900K (6.4 to 10.8, session of 2026-11-26), all of it of
+/// the thread a frame waits for. But the records a submission's lists read
+/// are final when the title submits them (`queue/behind.rs`: those "of lists
+/// submitted are the card's to read until a fence behind them is reached"),
+/// and by then our thread is ten submissions behind. So a round begun after
+/// that call has all of them, and it is long over when the submission is
+/// prepared. Rounds made for no submission are nothing new (the early ones).
+#[cfg(windows)]
+fn sync_ahead() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| sync_aside() && std::env::var_os("VICTORY_HEAP_SYNC_AHEAD").is_some_and(|v| v == "1"))
+}
+
+/// At the title's submit call ([`sync_ahead`]): the number of the first round
+/// that begins after this, and the thread is told to make one. 0 without the
+/// switch or the thread.
+#[cfg(windows)]
+pub(crate) fn sync_mark() -> u64 {
+    use std::sync::atomic::Ordering::{Acquire, Release, SeqCst};
+    if !sync_ahead() || !SYNC_THREAD.load(Acquire) {
+        return 0;
+    }
+    // (The round being made, if one is, has this number or a lower one: it
+    // may have read a page before the title wrote it.)
+    let mark = ROUND_BEGUN.load(SeqCst) + 1;
+    // Under the lock, so that the thread is not between its look at the wish
+    // and its wait.
+    let rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
+    ROUND_WISHED.store(true, Release);
+    drop(rounds);
+    SYNC_ROUNDS.1.notify_all();
+    mark
+}
+
+#[cfg(windows)]
+thread_local! {
+    /// The mark ([`sync_mark`]) of the submission this thread is about to
+    /// prepare: 0 if it has none.
+    static SYNC_MARK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The thread that prepares submissions says which mark the one it takes up
+/// now was given (`queue/behind.rs`); 0 for anything else it does.
+#[cfg(windows)]
+pub(crate) fn sync_marked(mark: u64) {
+    SYNC_MARK.set(mark);
+}
+
+/// [`begin_sync_heaps`] for a submission out of the line: nothing to wait for
+/// if a round begun after the title's call is over ([`sync_ahead`]).
+#[cfg(windows)]
+pub(crate) fn begin_sync_heaps_marked() -> SyncedHeaps {
+    let mark = SYNC_MARK.get();
+    if mark != 0 && ROUND_ENDED.load(std::sync::atomic::Ordering::SeqCst) >= mark {
+        return SyncedHeaps(None);
+    }
+    begin_sync_heaps()
+}
+
 /// [`sync_heaps`], begun; done when it is dropped (with [`sync_aside`]), or
 /// when this returns.
 #[cfg(windows)]
@@ -213,7 +294,7 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
         return SyncedHeaps(None);
     }
     static STARTED: std::sync::Once = std::sync::Once::new();
-    static THREAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static THREAD: &std::sync::atomic::AtomicBool = &SYNC_THREAD;
     STARTED.call_once(|| {
         let made = std::thread::Builder::new().name("victory-heap-sync".into()).spawn(|| {
             crate::cores::keep_on_fast_cores("victory-heap-sync");
@@ -232,6 +313,10 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                 let mut r = rounds();
                 let mut asked = r.0 != r.1;
                 while !asked {
+                    // (Looked at under the lock `sync_mark` sets it under.)
+                    if ROUND_WISHED.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                        break;
+                    }
                     let Some(every) = sync_early().filter(|_| last.elapsed().as_millis() < 500) else {
                         r = SYNC_ROUNDS.1.wait(r).unwrap_or_else(|e| e.into_inner());
                         asked = r.0 != r.1;
@@ -251,7 +336,11 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                 });
                 let _round =
                     crate::timeline::span(if asked { "the heaps' records, for a submission" } else { "the heaps' records, early" });
+                // A wish made before this round begins is met by it.
+                ROUND_WISHED.store(false, std::sync::atomic::Ordering::Release);
+                let number = ROUND_BEGUN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                 let _ = std::panic::catch_unwind(sync_heaps);
+                ROUND_ENDED.store(number, std::sync::atomic::Ordering::SeqCst);
             }
         });
         THREAD.store(made.is_ok(), std::sync::atomic::Ordering::Release);
@@ -340,7 +429,12 @@ pub(crate) fn sync_heaps() {
         // Those of the changed pages, made together at the end.
         let mut make: Vec<u32> = Vec::new();
         let began = std::time::Instant::now();
-        let taken = written.take(start as usize, end as usize);
+        // Only the pages that hold records with a host slot: of a title's
+        // heap of 1,245,184 views a capped host heap mirrors 737,855, and the
+        // pages past them (the draws' own tables, 67 to 93 a frame, 5 MB) were
+        // asked about, read and compared with nothing to make of them.
+        let mirrored_end = (start + u64::from(mirrored_count) * step).next_multiple_of(crate::watch::PAGE as u64).min(end);
+        let taken = written.take(start as usize, mirrored_end as usize);
         spent[0] += since(began);
         let mut parts: Vec<(usize, usize)> = Vec::new();
         for (range_from, range_end) in taken {

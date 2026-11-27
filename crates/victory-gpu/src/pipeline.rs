@@ -130,6 +130,7 @@ pub(crate) struct Translated {
     /// A compute program's threads in a group.
     pub(crate) threads: Option<[u32; 3]>,
     pub(crate) used: Vec<victory_shader::UsedResource>,
+    pub(crate) tables: crate::draw::TablePlan,
     /// Whether the shader's code can store to buffer memory ([`stores`]);
     /// true when its code is not known.
     pub(crate) stores: bool,
@@ -222,10 +223,12 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         })
         .map(|p| p.used)
         .unwrap_or_default();
+    let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
     Ok(Translated {
         host,
         threads,
         used,
+        tables,
         stores,
         stores_by_address,
         picks: Default::default(),
@@ -509,6 +512,42 @@ pub(crate) fn is_skipped(this: This) -> bool {
     !this.is_null() && skipped_shader(pipeline(this)).is_some()
 }
 
+/// Draws and dispatches that did not run since the last [`take_not_run`],
+/// by pipeline and its state then: what that was in words, and how many.
+/// In every build: the frame line's "dropped without a host pipeline"
+/// counts them all alike, and a session of 2026-11-26 lost 27% of its draws
+/// with nothing in the log to say which or why.
+#[cfg(windows)]
+static NOT_RUN: Mutex<Option<HashMap<(usize, u8), (String, u64)>>> = Mutex::new(None);
+
+/// Counts a draw or dispatch of the pipeline `this` that did not run.
+#[cfg(windows)]
+pub(crate) fn note_not_run(this: This) {
+    let mut all = NOT_RUN.lock().unwrap_or_else(|e| e.into_inner());
+    let all = all.get_or_insert_with(HashMap::new);
+    if this.is_null() {
+        all.entry((0, 9)).or_insert_with(|| ("no pipeline set".to_owned(), 0)).1 += 1;
+        return;
+    }
+    let p = pipeline(this);
+    let state = make::state_code(&p.host);
+    all.entry((this as usize, state)).or_insert_with(|| (make::state(&p.host).1, 0)).1 += 1;
+}
+
+/// What [`note_not_run`] counted since the last call, most first.
+#[cfg(windows)]
+pub(crate) fn take_not_run() -> Vec<(String, u64)> {
+    let all = NOT_RUN.lock().unwrap_or_else(|e| e.into_inner()).take();
+    // (Pipelines of the same shaders and state are one line.)
+    let mut by_text: HashMap<String, u64> = HashMap::new();
+    for (_, (text, n)) in all.into_iter().flatten() {
+        *by_text.entry(text).or_default() += n;
+    }
+    let mut all: Vec<(String, u64)> = by_text.into_iter().collect();
+    all.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    all
+}
+
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
 /// for want of a host pipeline (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -786,6 +825,13 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
 #[cfg(windows)]
 pub fn save_pipeline_cache() {
     library::save(true);
+}
+
+/// Has the frame lines so far in their file (`VICTORY_FRAME_CSV`; at the end
+/// of a run).
+#[cfg(windows)]
+pub fn flush_frame_lines() {
+    crate::host::frame_csv::flush();
 }
 
 #[cfg(test)]

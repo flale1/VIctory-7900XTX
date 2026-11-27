@@ -380,6 +380,9 @@ fn end() {
     // Compiled host pipelines kept for the next run.
     #[cfg(windows)]
     victory_gpu::pipeline::save_pipeline_cache();
+    // The frame lines not yet in their file (`VICTORY_FRAME_CSV`).
+    #[cfg(windows)]
+    victory_gpu::pipeline::flush_frame_lines();
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }

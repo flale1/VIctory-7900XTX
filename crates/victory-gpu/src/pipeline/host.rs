@@ -524,6 +524,7 @@ impl HostPipeline {
                         slot == victory_shader::emit::SLOT_FAULTS
                     } else {
                         slot == victory_shader::emit::SLOT_STRIDES
+                            || slot == victory_shader::emit::SLOT_TABLE_STRIDES
                             || slot == victory_shader::emit::SLOT_MEMORY
                     };
                     if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && !ours && bounded_root_srvs() {
@@ -572,12 +573,52 @@ impl HostPipeline {
                     });
                 }
             }
+            // For the colour steps and the lost channel of bright colours
+            // (PS_CompositeNMB, session of 2026-11-26): the static samplers
+            // of the shaders named in `VICTORY_SAMPLER_SHADERS` (hashes as
+            // logged, comma separated) are logged once each, and with
+            // `VICTORY_SAMPLER_FORCE=1` made trilinear and clamped. A test
+            // switch, off by default.
+            static NAMED: std::sync::OnceLock<(Vec<String>, bool)> = std::sync::OnceLock::new();
+            let (named, force) = NAMED.get_or_init(|| {
+                (
+                    std::env::var("VICTORY_SAMPLER_SHADERS")
+                        .map(|v| v.split(',').map(|h| h.trim().to_owned()).filter(|h| !h.is_empty()).collect())
+                        .unwrap_or_default(),
+                    std::env::var_os("VICTORY_SAMPLER_FORCE").is_some_and(|v| v == "1"),
+                )
+            });
+            let named = named.iter().any(|h| *h == shader.hash);
+            if named {
+                static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+                let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+                if !said.contains(&shader.hash) {
+                    said.push(shader.hash.clone());
+                    for (n, s) in t.static_samplers.iter().enumerate() {
+                        tracing::info!(
+                            shader = %shader.hash,
+                            stage = shader.stage,
+                            register = n,
+                            filter = format_args!("{:#x}", s.filter),
+                            address = ?s.address,
+                            comparison = s.comparison,
+                            lod_bias = s.mip_lod_bias,
+                            min_lod = s.min_lod,
+                            max_lod = s.max_lod,
+                            forced = *force,
+                            "a static sampler of a named shader (VICTORY_SAMPLER_SHADERS)"
+                        );
+                    }
+                }
+            }
             for (n, s) in t.static_samplers.iter().enumerate() {
+                // (Not the comparison filters, bit 7: shadow lookups.)
+                let forced = named && *force && s.filter & 0x80 == 0;
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
-                    Filter: D3D12_FILTER(s.filter_for_host(aniso_point_mip_supported) as i32),
-                    AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
-                    AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
-                    AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
+                    Filter: D3D12_FILTER(if forced { 0x15 } else { s.filter_for_host(aniso_point_mip_supported) as i32 }),
+                    AddressU: D3D12_TEXTURE_ADDRESS_MODE(if forced { 3 } else { s.address[0] as i32 }),
+                    AddressV: D3D12_TEXTURE_ADDRESS_MODE(if forced { 3 } else { s.address[1] as i32 }),
+                    AddressW: D3D12_TEXTURE_ADDRESS_MODE(if forced { 3 } else { s.address[2] as i32 }),
                     MipLODBias: s.mip_lod_bias,
                     MaxAnisotropy: s.max_anisotropy,
                     ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),

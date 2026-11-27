@@ -208,6 +208,89 @@ pub fn fingerprint() -> String {
     h.finalize().to_hex()[..16].to_owned()
 }
 
+/// What `victory warm` names the pipelines in whose compilation the driver
+/// crashed or hung: a line each, the key, then (from this version on) the
+/// [`fingerprint`] it was found with, then how the process ended.
+const BAD: &str = "warm-bad.txt";
+
+/// The keys listed in [`BAD`], read once, and those a run was told of.
+struct Bad {
+    keys: HashSet<String>,
+    told: Mutex<HashSet<String>>,
+}
+
+static BAD_ONES: OnceLock<Option<Bad>> = OnceLock::new();
+
+/// Title pipelines left out so far as [`bad`] (each key once).
+static BAD_LEFT_OUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// For the workers' summary line: [`BAD_LEFT_OUT`].
+pub(super) fn bad_left_out() -> u64 {
+    BAD_LEFT_OUT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn hex(word: &str, len: usize) -> bool {
+    word.len() == len && word.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The bad keys in the text of [`BAD`], and how many lines were passed over
+/// as found with another fingerprint than `current` (asked for only when a
+/// line names one). A line without a fingerprint (written before warm noted
+/// it) counts for every driver: the full warm that found them, 83,566
+/// pipelines, is not asked for again. The file is only ever added to: a line
+/// torn inside its key is passed over.
+fn bad_keys(listed: &str, mut current: impl FnMut() -> String) -> (HashSet<String>, usize) {
+    let (mut keys, mut others, mut now) = (HashSet::new(), 0, None);
+    for line in listed.lines() {
+        let mut words = line.split(' ');
+        let Some(key) = words.next().filter(|k| hex(k, 32)) else { continue };
+        if let Some(of) = words.next().filter(|w| hex(w, 16))
+            && of != now.get_or_insert_with(&mut current).as_str()
+        {
+            others += 1;
+            continue;
+        }
+        keys.insert(key.to_owned());
+    }
+    (keys, others)
+}
+
+/// Whether the title pipeline with `key` (made of `shaders`) is one the warm
+/// run found to crash or hang the driver's compiler ([`BAD`], beside the
+/// library): such a pipeline is not handed to the driver in the running
+/// title, and its draws and dispatches are dropped as those of a pipeline
+/// that does not translate. Compiled when a draw first wanted it, one ended
+/// the whole run 12 min 40 s into play (an access violation reading 0x8 in
+/// `amdxc64.dll`, Radeon RX 9060 XT; warm had seen the same pipelines end
+/// their processes with 0xc0000005).
+/// On by default where the file is there; `VICTORY_WARM_BAD=0` makes them as
+/// before, so that a newer driver can be tried without deleting the file.
+pub(super) fn bad(key: &str, shaders: &[Arc<Shader>]) -> bool {
+    let ones = BAD_ONES.get_or_init(|| {
+        if std::env::var_os("VICTORY_WARM_BAD").is_some_and(|v| v == "0") {
+            return None;
+        }
+        let listed = std::fs::read(super::library::folder()?.join(BAD)).ok()?;
+        let (keys, others) = bad_keys(&String::from_utf8_lossy(&listed), fingerprint);
+        tracing::info!(
+            pipelines = keys.len(),
+            of_another_driver_or_translator = others,
+            "pipelines the warm run found to crash the driver's compiler: left out when the title creates them (VICTORY_WARM_BAD=0: made)"
+        );
+        (!keys.is_empty()).then(|| Bad { keys, told: Mutex::new(HashSet::new()) })
+    });
+    let Some(ones) = ones else { return false };
+    if !ones.keys.contains(key) {
+        return false;
+    }
+    // The title may create the same pipeline more than once.
+    if ones.told.lock().unwrap_or_else(|e| e.into_inner()).insert(key.to_owned()) {
+        BAD_LEFT_OUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        tracing::warn!(key, ?shaders, "a pipeline the warm run found to crash the driver's compiler is left out");
+    }
+    true
+}
+
 /// The translations of earlier runs are in `dir` (the pipeline library is
 /// not used: what is made here is the driver's to keep).
 pub fn use_translations(dir: PathBuf) {
@@ -450,6 +533,25 @@ mod tests {
         assert_eq!(back.describe(), g.describe());
         assert!(GraphicsState::get(&bytes[..bytes.len() - 1]).is_none());
         assert!(GraphicsState::get(&bytes[..9]).is_none());
+    }
+
+    #[test]
+    fn bad_keys_are_those_of_this_fingerprint() {
+        let (a, b, c, d) = ("a".repeat(32), "b".repeat(32), "c".repeat(32), "d".repeat(32));
+        let listed = format!(
+            "{a} exit code: 0xc0000005
+{b} 0123456789abcdef hung for 180 s
+{c} fedcba9876543210 exit code: 0xc0000005
+
+{}",
+            &d[..20]
+        );
+        let (keys, others) = bad_keys(&listed, || "0123456789abcdef".to_owned());
+        assert!(keys.contains(&a) && keys.contains(&b));
+        assert_eq!((keys.len(), others), (2, 1));
+        // No line names a fingerprint: none is asked for.
+        let (keys, others) = bad_keys(&format!("{a} hung for 180 s"), || unreachable!());
+        assert_eq!((keys.len(), others), (1, 0));
     }
 
     #[test]

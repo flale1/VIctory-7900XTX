@@ -316,6 +316,24 @@ pub extern "system" fn XMemFree(address: *mut c_void, attributes: u64) {
     }
 }
 
+/// Whether [`XMemAllocDefault`] gives blocks of 1 MiB or more as
+/// write-watched pages (`VICTORY_XMEM_WATCHED=1`), or only those of a size
+/// in KiB between two bounds (`VICTORY_XMEM_WATCHED=20000-21000`): with all
+/// of them (seven, of 8 to 84 MB) what went up to the card fell from 53 to
+/// 27 MB a frame and geometry, lights and shadows were of old bytes.
+static WATCHED_SIZES: LazyLock<Option<(usize, usize)>> = LazyLock::new(|| {
+    let v = std::env::var("VICTORY_XMEM_WATCHED").ok()?;
+    if v == "1" {
+        return Some((MIB, usize::MAX));
+    }
+    let (low, high) = v.split_once('-')?;
+    Some((low.trim().parse::<usize>().ok()? << 10, high.trim().parse::<usize>().ok()? << 10))
+});
+static WATCHED_ON: LazyLock<bool> = LazyLock::new(|| WATCHED_SIZES.is_some());
+/// The blocks given so, by address: [`XMemFreeDefault`] tells them from
+/// blocks of the heap, which have a header in front.
+static WATCHED: Mutex<std::collections::BTreeSet<usize>> = Mutex::new(std::collections::BTreeSet::new());
+
 /// The system allocator behind [`XMemAlloc`].
 pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_void {
     if attributes & ALLOC_32BIT != 0 {
@@ -330,6 +348,28 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     let Some(layout) = layout(size, attributes) else {
         return std::ptr::null_mut();
     };
+    // Big blocks as write-watched pages of their own (`VICTORY_XMEM_WATCHED=1`;
+    // off by default): from the heap nothing tells which pages were written,
+    // and a title buffer there is copied whole at each refresh. One of 21 MB
+    // was copied twice, sent up whole and fetched whole every frame (8 to
+    // 9.5 ms of the submitting thread, 42 % of what went up to the card).
+    if size >= MIB && layout.align() <= PAGE && WATCHED_SIZES.is_some_and(|(low, high)| (low..=high).contains(&size)) {
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        // SAFETY: a fresh allocation.
+        let at = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                size,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        };
+        if !at.is_null() {
+            WATCHED.lock().unwrap_or_else(|e| e.into_inner()).insert(at as usize);
+            tracing::info!(kb = size >> 10, ?at, "XMemAllocDefault: a big block as write-watched pages (VICTORY_XMEM_WATCHED=1)");
+            return at;
+        }
+    }
     // shortcut: the host heap's addresses lie above 2^40, unlike the
     // console's; nothing seen builds ray-tracing structures in this memory
     // (the title uses its GPU heap). Sub-allocate from a
@@ -339,6 +379,9 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     if block.is_null() {
         tracing::warn!(size, "XMemAllocDefault: the host heap is out of memory");
         return block.cast();
+    }
+    if size >= 16 * MIB {
+        tracing::info!(mb = size >> 20, at = ?block, "XMemAllocDefault: a big block from the host heap");
     }
     // SAFETY: the block holds the alignment (at least the header) and then
     // `size` bytes.
@@ -360,6 +403,11 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
+            VirtualFree(address, 0, MEM_RELEASE);
+            return;
+        }
+        // Pages of its own (no header in front of them).
+        if *WATCHED_ON && WATCHED.lock().unwrap_or_else(|e| e.into_inner()).remove(&(address as usize)) {
             VirtualFree(address, 0, MEM_RELEASE);
             return;
         }

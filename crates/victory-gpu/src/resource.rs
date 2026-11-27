@@ -937,6 +937,21 @@ pub(crate) struct Memory {
     /// Set when the memory came from the title's allocator, with these
     /// allocation attributes (it goes back there).
     attributes: Option<u64>,
+    /// Set when the memory is write-watched pages of its own
+    /// ([`heap_watched`]): decommitted, not freed, when dropped.
+    watched: bool,
+}
+
+/// Whether memory of 1 MiB or more that we give the title out of our own
+/// allocator (a heap it made through the device) is write-watched pages in
+/// [4 GiB, 2^37), as its own pools and the lists' upload memory are
+/// (`VICTORY_HEAP_WATCHED=1`; off by default). From the process heap nothing
+/// tells which pages were written, and a buffer there is copied whole at each
+/// refresh: one of 21 MB was copied twice, sent up whole and fetched whole
+/// every frame (8 to 9.5 ms of the submitting thread, 42 % of what went up).
+fn heap_watched() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_HEAP_WATCHED"))
 }
 
 pub type AllocRoutine = extern "system" fn(usize, u64) -> *mut c_void;
@@ -1014,6 +1029,7 @@ impl Memory {
             ptr,
             layout,
             attributes: Some(attributes),
+            watched: false,
         })
     }
 
@@ -1033,24 +1049,50 @@ impl Memory {
             .filter(|&(size, _)| size > 0)
             .and_then(|(size, align)| Layout::from_size_align(size, align).ok())
             .ok_or(E_INVALIDARG)?;
+        // Pages of its own, zeroed by the system and aligned to 64 KiB.
+        const BLOCK: usize = 64 << 10;
+        if layout.size() >= 1 << 20
+            && layout.align() <= BLOCK
+            && heap_watched()
+            && let Some(at) = crate::upload::reserve(layout.size().next_multiple_of(BLOCK))
+            && let Some(ptr) = NonNull::new(at as *mut u8)
+        {
+            tracing::info!(kb = info.size >> 10, at = ?ptr, "memory for the title from our allocator, write-watched (VICTORY_HEAP_WATCHED=1)");
+            return Ok(Memory {
+                ptr,
+                layout,
+                attributes: None,
+                watched: true,
+            });
+        }
         // SAFETY: the size is non-zero.
         let ptr = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(E_OUTOFMEMORY)?;
         // The big ones are named in the log: the memory line counts our own
         // allocations by size, and these are the title's memory given out
         // of ours (a heap it made through the device, a descriptor heap).
-        if info.size >= 32 << 20 {
+        if info.size >= 16 << 20 {
             tracing::info!(mb = info.size >> 20, at = ?ptr, "memory for the title from our allocator (a heap or a descriptor heap)");
         }
         Ok(Memory {
             ptr,
             layout,
             attributes: None,
+            watched: false,
         })
     }
 }
 
 impl Drop for Memory {
     fn drop(&mut self) {
+        if self.watched {
+            // The pages go back, the addresses do not: what is known of
+            // memory by its address is kept for good, so the same addresses
+            // must not become another buffer.
+            use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
+            // SAFETY: pages `new` reserved, of this size, that nothing names now.
+            unsafe { VirtualFree(self.ptr.as_ptr().cast(), self.layout.size().next_multiple_of(64 << 10), MEM_DECOMMIT) };
+            return;
+        }
         match (self.attributes, ALLOCATOR.get()) {
             (Some(attributes), Some(&(_, free))) => free(self.ptr.as_ptr().cast(), attributes),
             // SAFETY: allocated in `new` with this layout.
@@ -2106,6 +2148,13 @@ pub(crate) fn let_go_idle() {
                 // state of the texture let go (it says "uploaded").
                 crate::texture::unstage(at as This);
                 r.host.wanted.store(u32::MAX, Relaxed);
+                // Not looked at again until it is used again (`hosted` says
+                // when): a texture whose copy went kept its last use, and
+                // with a limit every one of them was taken into `by_age`
+                // and locked at each look, the oldest first: 99,000 after
+                // half an hour, 12 to 20 ms of the submitting thread once a
+                // second where a look had taken 0.1 to 0.7.
+                r.host.used.store(0, Relaxed);
                 made.take()
             } else {
                 None
@@ -2379,6 +2428,14 @@ pub(crate) fn host_resource<'a>(
     Some(unsafe { &*std::ptr::from_ref(&host.texture) })
 }
 
+/// Whether `this` is a valid title resource created by this runtime.
+#[cfg(windows)]
+pub(crate) fn is_resource(this: This) -> bool {
+    let mut table = [0; size_of::<usize>()];
+    crate::host::read_into(this.cast(), &mut table)
+        && usize::from_ne_bytes(table) == RESOURCE_FUNCTIONS.0.as_ptr() as usize
+}
+
 /// A title texture's host copy, shared, for a list to hold.
 #[cfg(windows)]
 pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
@@ -2525,6 +2582,7 @@ fn host_texture_as(
         }
     };
     if let Err(e) = &made {
+        crate::residency::allocation_error(&e);
         tracing::warn!(error = %e, desc = ?d, reserved, "no host texture");
     }
     if !reserved

@@ -84,11 +84,21 @@ pub(super) trait Work: Send {
     }
     /// Does it. `forced`: its wait was not met.
     fn go(self, forced: bool);
+    /// Called as it is put in the line, by the thread that puts it there: a
+    /// mark it keeps until it is done (0: none).
+    fn entered(&self) -> u64 {
+        0
+    }
+    /// Called right before [`Work::go`], by the thread that does it, with the
+    /// mark it was given (the latest of those taken along with it).
+    fn begin(_mark: u64) {}
 }
 
 struct Entry<W> {
     number: u64,
     queue: usize,
+    /// [`Work::entered`]'s. The parts an entry unfolds into keep its mark.
+    mark: u64,
     what: W,
 }
 
@@ -144,7 +154,8 @@ impl<W: Work> Lane<W> {
         state.runs += usize::from(what.runs());
         let number = state.next;
         state.next += 1;
-        state.items.push_back(Entry { number, queue, what });
+        let mark = what.entered();
+        state.items.push_back(Entry { number, queue, mark, what });
     }
 
     /// Adds to the end of the line, and has it looked at.
@@ -255,12 +266,12 @@ impl<W: Work> Lane<W> {
 
     /// The parts of `entry`, which stands for them, in place `at`.
     fn unfold(state: &mut State<W>, at: usize, entry: Entry<W>) {
-        let (number, queue, runs) = (entry.number, entry.queue, usize::from(entry.what.runs()));
+        let (number, queue, mark, runs) = (entry.number, entry.queue, entry.mark, usize::from(entry.what.runs()));
         let parts = entry.what.unfold();
         state.runs -= runs;
         state.runs += parts.iter().filter(|p| p.runs()).count();
         for (i, what) in parts.into_iter().enumerate() {
-            state.items.insert(at + i, Entry { number, queue, what });
+            state.items.insert(at + i, Entry { number, queue, mark, what });
         }
     }
 
@@ -351,15 +362,22 @@ impl<W: Work> Lane<W> {
                 state.items.insert(at, next);
                 break;
             }
-            let Entry { number, queue, what } = next;
+            let Entry { number, queue, mark, what } = next;
             match entry.what.take_along(what) {
-                Ok(run) => runs += usize::from(run),
+                Ok(run) => {
+                    runs += usize::from(run);
+                    // (What a submission taken along was given is what the
+                    // whole has to see: the later one. A wait or a signal
+                    // has none.)
+                    entry.mark = entry.mark.max(mark);
+                }
                 Err(what) => {
-                    self.lock().items.insert(at, Entry { number, queue, what });
+                    self.lock().items.insert(at, Entry { number, queue, mark, what });
                     break;
                 }
             }
         }
+        W::begin(entry.mark);
         entry.what.go(forced);
         {
             let mut state = self.lock();
@@ -391,8 +409,12 @@ enum Job {
     Joined(usize, Vec<crate::list::Detached>, Vec<usize>, Vec<usize>, Vec<(usize, u64)>),
     /// A signal of the queue's.
     Signal(usize, u64),
-    /// A frame is shown: the texture and the state its lists leave it in.
-    Present(Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>, super::Shown),
+    /// A frame is shown: the base texture (and optional overlay plane) and the states their lists leave them in.
+    Present(
+        Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
+        Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
+        super::Shown,
+    ),
 }
 
 // SAFETY: D3D12 objects are free-threaded; a job is touched by whoever put it
@@ -456,6 +478,18 @@ impl Work for Job {
 
     fn runs(&self) -> bool {
         matches!(self, Job::Run(..) | Job::Joined(..) | Job::Lists(..))
+    }
+
+    /// A submission is put in the line inside the title's submit call: the
+    /// records its lists read are final from here on, and a round of the
+    /// heaps' records begun after this has them
+    /// (`crate::descriptor::sync_ahead`).
+    fn entered(&self) -> u64 {
+        if self.runs() { crate::descriptor::sync_mark() } else { 0 }
+    }
+
+    fn begin(mark: u64) {
+        crate::descriptor::sync_marked(mark);
     }
 
     fn take_along(&mut self, next: Job) -> Result<bool, Job> {
@@ -569,12 +603,16 @@ impl Work for Job {
                     crate::fence::set(fence as This, value);
                 }
             }
-            Job::Present(texture, shown) => {
+            Job::Present(texture, overlay, shown) => {
                 if let Some((texture, state)) = texture {
                     // (Where its lists were not translated when the title
                     // presented: the state they left it in.)
                     let state = if state == u32::MAX { texture.state.load(Relaxed) } else { state };
-                    super::show(&texture.texture, state, shown);
+                    let over = overlay.as_ref().map(|(ov, ov_state)| {
+                        let st = if *ov_state == u32::MAX { ov.state.load(Relaxed) } else { *ov_state };
+                        (&ov.texture, st)
+                    });
+                    super::show_planes(&texture.texture, state, over, shown);
                 }
                 QUEUED.fetch_sub(1, Relaxed);
             }
@@ -811,10 +849,15 @@ pub(super) fn wait(this: This, fence: This, value: u64) {
 
 /// A present on queue `this` of `texture`, in the state the lists recorded so
 /// far leave it in.
-pub(super) fn present(this: This, texture: Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>, shown: super::Shown) {
+pub(super) fn present(
+    this: This,
+    texture: Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
+    overlay: Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
+    shown: super::Shown,
+) {
     QUEUED.fetch_add(1, Relaxed);
     STATS[PRESENTS].fetch_add(1, Relaxed);
-    LANE.push(this as usize, [Job::Present(texture, shown)]);
+    LANE.push(this as usize, [Job::Present(texture, overlay, shown)]);
     let began = Instant::now();
     let _waiting = crate::timeline::span("a present waits for the one before it to be sent");
     LANE.wait_presents(frames_most());
