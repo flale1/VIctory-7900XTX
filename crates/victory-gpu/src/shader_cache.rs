@@ -99,7 +99,21 @@ fn build() -> [u8; 32] {
     for value in victory_shader::emit::host_settings() {
         hash.update(&value.to_le_bytes());
     }
-    *hash.finalize().as_bytes()
+    let key = *hash.finalize().as_bytes();
+    // Once per run: the key the run translates and caches with, to compare with `victory shaders`.
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    LOGGED.call_once(|| {
+        let [waves, views, raw, rdna] = victory_shader::emit::host_settings();
+        tracing::warn!(
+            key = %key.iter().take(8).map(|b| format!("{b:02x}")).collect::<String>(),
+            waves,
+            views,
+            raw_views = raw,
+            rdna,
+            "translation cache key (host waves, view limit, raw views, rdna are in it)"
+        );
+    });
+    key
 }
 
 /// What tells one set of translations from another ([`build`]).
