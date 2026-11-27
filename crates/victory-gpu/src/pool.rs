@@ -625,10 +625,10 @@ mod tests {
 
     #[test]
     fn empty_blocks_stay_while_the_card_has_room() {
-        assert_eq!(spares(Some([100, 84, 0, 0]), true), SPARE_KEPT);
-        assert_eq!(spares(Some([100, 85, 0, 0]), true), SPARE);
-        assert_eq!(spares(Some([100, 10, 0, 0]), false), SPARE);
-        assert_eq!(spares(None, true), SPARE);
+        assert_eq!(spares(Some([100, 84, 0, 0]), true, SPARE_KEPT), SPARE_KEPT);
+        assert_eq!(spares(Some([100, 85, 0, 0]), true, SPARE_KEPT), SPARE);
+        assert_eq!(spares(Some([100, 10, 0, 0]), false, SPARE_KEPT), SPARE);
+        assert_eq!(spares(None, true, SPARE_KEPT), SPARE);
     }
 
     #[test]
