@@ -126,7 +126,24 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    let translate = |c: &[u8]| {
+        let r = victory_shader::emit::translate(c).map_err(|e| e.to_string());
+        // `VICTORY_WAVE_WHY=1`: one line per translated program (cache misses only). Logging only.
+        if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+            let hash = blake3::hash(c).to_hex();
+            let outcome = match &r {
+                Ok(s) => format!("translated {:?}", s.stage),
+                Err(e) => format!("refused: {e}"),
+            };
+            eprintln!(
+                "WAVE64-PROGRAM {} form={} host_wave={} result={outcome}",
+                &hash[..16],
+                victory_shader::emit::last_form(),
+                victory_shader::emit::host_settings()[0]
+            );
+        }
+        r
+    };
     match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate),
         None => translate(container),
