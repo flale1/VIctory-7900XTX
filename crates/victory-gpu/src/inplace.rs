@@ -294,6 +294,13 @@ fn views() -> std::sync::RwLockReadGuard<'static, Views> {
     VIEWS.read().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Bytes of the title's sections: (committed, only reserved), for the memory log.
+pub(crate) fn section_totals() -> (u64, u64) {
+    views().sections.iter().fold((0, 0), |(c, r), &(_, bytes, committed)| {
+        if committed { (c + bytes, r) } else { (c, r + bytes) }
+    })
+}
+
 fn views_mut() -> std::sync::RwLockWriteGuard<'static, Views> {
     VIEWS.write().unwrap_or_else(|e| e.into_inner())
 }

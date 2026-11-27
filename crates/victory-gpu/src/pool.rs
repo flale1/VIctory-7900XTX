@@ -365,6 +365,11 @@ pub(crate) fn texture_room() -> u64 {
     (lock(&TEXTURES).blocks() as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed))
 }
 
+/// Texture blocks, bytes the textures hold, and staging blocks (for the memory log).
+pub(crate) fn stats() -> [u64; 3] {
+    [lock(&TEXTURES).blocks() as u64, HELD.load(Ordering::Relaxed), lock(&STAGING).blocks() as u64]
+}
+
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 2] {

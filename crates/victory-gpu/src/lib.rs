@@ -40,6 +40,7 @@ mod book;
 #[cfg(windows)]
 mod host;
 mod low_ram;
+mod memlog;
 #[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
